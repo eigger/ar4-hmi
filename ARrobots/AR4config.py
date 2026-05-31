@@ -75,7 +75,7 @@ class AR4_Configuration(object):
                 self.Environment['Platform']['IS_SUPPORTED'] = True
             case "Darwin":
                 self.Environment['Platform']['IS_DARWIN'] = True
-                self.Environment['Platform']['IS_SUPPORTED'] = False
+                self.Environment['Platform']['IS_SUPPORTED'] = True
             case _:
                 pass
 
@@ -115,7 +115,7 @@ class AR4_Configuration(object):
             case "Windows":
                 return False
             case "Darwin":
-                return False
+                return len(self._list_mac_opencv_cameras()) > 0
             case _:
                 return False
             
@@ -145,7 +145,10 @@ class AR4_Configuration(object):
         if self.Environment['Cameras']['HAS_CSI_CAMERA']:
             self.Environment['Cameras']['Enum'] += self._list_csi_rpicam()
         if self.Environment['Cameras']['HAS_USB_CAMERA']:
-            self.Environment['Cameras']['Enum'] += self._list_usb_v4l2()
+            if self.Environment['Platform']['IS_DARWIN']:
+                self.Environment['Cameras']['Enum'] += self._list_mac_opencv_cameras()
+            else:
+                self.Environment['Cameras']['Enum'] += self._list_usb_v4l2()
 
         # de-duplicate entries by id
         seen = set()
@@ -193,6 +196,33 @@ class AR4_Configuration(object):
                 label=f"CSI: {model} (#{idx})",
                 id=f"rpicam:{idx}"
             ))
+        return entries
+
+    def _list_mac_opencv_cameras(self) -> List[CameraEntry]:
+        """Enumerate local USB/built-in cameras via OpenCV (macOS)."""
+        try:
+            import cv2
+        except ImportError:
+            logger.debug("Debug - OpenCV not available for macOS camera enumeration")
+            return []
+
+        entries: List[CameraEntry] = []
+        for idx in range(10):
+            cap = None
+            try:
+                cap = cv2.VideoCapture(idx)
+                if not cap.isOpened():
+                    continue
+                entries.append(CameraEntry(
+                    kind="USB",
+                    label=f"Camera {idx}",
+                    id=str(idx),
+                ))
+            except Exception:
+                continue
+            finally:
+                if cap is not None:
+                    cap.release()
         return entries
 
     def _list_usb_v4l2(self) -> List[CameraEntry]:

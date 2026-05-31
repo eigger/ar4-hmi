@@ -75,13 +75,19 @@ import sys
 import os
 from datetime import datetime
 
+if sys.version_info < (3, 10):
+    sys.exit(
+        "AR4 requires Python 3.10 or newer (match/case syntax). "
+        "On macOS try: python3.12 -m pip install -r requirements.txt && python3.12 AR4.py"
+    )
+
 ################################################################################################
 ## Logging Configuration
 import logging
 from ARrobots.Logging import CustomOutputHandler, ModuleFilter, dump_logger_info
 '''
 Check for debug mode from environment variable
-Linux - 'export DEBUG=true'
+Linux/macOS - 'export DEBUG=true'
 Windows - 'set DEBUG=true'
 '''
 DEBUG = os.getenv("DEBUG", "").lower() in ("1", "true", "yes", "on") #Check if DEBUG env var is set
@@ -121,12 +127,12 @@ if DEBUG:
 
 ## End Logging Configuration #######################################################################################
 
-from os import path, execv
+from os import path
 import pathlib
 import subprocess
 from multiprocessing.resource_sharer import stop
 import threading
-from threading import Lock, Thread
+from threading import Thread
 from queue import Queue
 
 import time
@@ -141,7 +147,6 @@ from numpy import mean
 import pickle
 import serial
 
-from matplotlib import pyplot as plt
 
 from tkinter import *
 # Import ttkbootstrap widgets to replace ttk widgets
@@ -150,7 +155,7 @@ from ttkbootstrap import Style as BootstrapStyle
 # from ttkbootstrap import *  # This makes ttkbootstrap widgets available globally
 from tkinter import simpledialog, messagebox
 import tkinter as tk
-from tkinter import ttk, Misc
+from tkinter import ttk
 from tkinter import filedialog as fd
 import tkinter.messagebox
 from PIL import Image, ImageTk
@@ -161,7 +166,6 @@ Frame = ttk_bootstrap.Frame
 
 import vtk
 from vtkmodules.tk.vtkTkRenderWindowInteractor import vtkTkRenderWindowInteractor
-import vtkmodules.vtkInteractionStyle as vtkIS
 
 import webbrowser
 import cv2
@@ -176,10 +180,6 @@ from ARrobots.HMI.Calibration import apply_calibration
 # Cross-Compat Patch
 # We need platform awareness, port enumeration, and some typing imports
 
-from pathlib import Path
-import platform
-from serial.tools import list_ports
-from typing import List
 
 from ARrobots.AR4config import AR4_Configuration
 
@@ -203,6 +203,10 @@ RUN['cropping'] = False
 root = Tk()
 root.wm_title("AR4 Software Ver 6.3.1")
 root.iconphoto(True, tk.PhotoImage(file="AR.png"))
+
+# Bootstrap style before UI build (macOS needs this for readable ttk buttons/combos)
+_bs_theme = "flatly" if CAL.get("curTheme", 0) == 1 else "darkly"
+root.style = BootstrapStyle(theme=_bs_theme)
 
 # Make headless RPi fit app on screen better
 if CE['Platform']['IS_RPI'] and CE['Platform']['IS_HEADLESS']:
@@ -269,6 +273,42 @@ nb.add(tab8, text='      Log      ')
 
 tab9 = ttk_bootstrap.Frame(nb)
 #nb.add(tab9, text='   Info    ')
+
+# ============================================================================
+# Shared helpers (refactor) - thin wrappers around repeated inline patterns.
+# ============================================================================
+def get_loop_mode():
+  """Build the 6-digit open/closed-loop mode string from the J1..J6 toggles."""
+  return (str(CAL['J1OpenLoopVal'].get()) + str(CAL['J2OpenLoopVal'].get())
+          + str(CAL['J3OpenLoopVal'].get()) + str(CAL['J4OpenLoopVal'].get())
+          + str(CAL['J5OpenLoopVal'].get()) + str(CAL['J6OpenLoopVal'].get()))
+
+
+def send_command(command, wait=0.1):
+  """Show the command in the sent-field, write it to the controller, and return its reply line."""
+  cmdSentEntryField.delete(0, 'end')
+  cmdSentEntryField.insert(0, command)
+  RUN['ser'].write(command.encode())
+  RUN['ser'].flushInput()
+  time.sleep(wait)
+  return str(RUN['ser'].readline().strip(), 'utf-8')
+
+
+def save_program_to_file():
+  """Write the current program listing (tab1.progView) out to the active program file."""
+  items = tab1.progView.get(0, END)
+  file_path = path.relpath(ProgEntryField.get())
+  with open(file_path, 'w', encoding='utf-8') as f:
+    for item in items:
+      f.write(str(item.strip(), encoding='utf-8'))
+      f.write('\n')
+
+
+def read_speed_fields():
+  """Return (Speed, ACCspd, DECspd, ACCramp) from the speed / accel entry fields."""
+  return (speedEntryField.get(), ACCspeedField.get(),
+          DECspeedField.get(), ACCrampField.get())
+
 
 def on_closing():
   cv2.destroyAllWindows()
@@ -1562,6 +1602,7 @@ def toggle_offline_mode():
     RUN['offlineMode'] = not RUN['offlineMode']
     if RUN['offlineMode']:
         offline_button.config(text="Go Online", style="Offline.TButton")
+        _schedule_mac_theme_refresh()
         almStatusLab.config(text="SYSTEM IN OFFLINE MODE", style="Warn.TLabel")
         almStatusLab2.config(text="SYSTEM IN OFFLINE MODE", style="Warn.TLabel")
         RUN['VR_angles'] = [0.000, 0.000, 0.000, 0.000, 90.000, 0.000]
@@ -1587,6 +1628,7 @@ def toggle_offline_mode():
 
     else:
         offline_button.config(text="Run Offline", style="Online.TButton")
+        _schedule_mac_theme_refresh()
         almStatusLab.config(text="SYSTEM IN ONLINE MODE", style="OK.TLabel")
         almStatusLab2.config(text="SYSTEM IN ONLINE MODE", style="OK.TLabel")
         requestPos()
@@ -1595,35 +1637,6 @@ def toggle_offline_mode():
         
 def request_render():
     RUN['render_window'].Render()
-
-def update_joint_transforms():
-    angles = RUN['VR_angles']  # List of 6 joint angles in degrees
-
-    joint_stl_keys = [
-        "Link 1-1.STL",
-        "Link 2-1.STL",
-        "Link 3-1.STL",
-        "Link 4-1.STL",
-        "Link 5-1.STL",
-        "Link 6-1.STL",
-    ]
-
-    for i, stl_key in enumerate(joint_stl_keys):
-        joint_tf = RUN['joint_transforms'][stl_key]
-        joint_tf.Identity()
-
-        if i == 0:
-            joint_tf.RotateZ(angles[i])
-        elif i == 1:
-            joint_tf.RotateY(angles[i])
-        elif i == 2:
-            joint_tf.RotateY(angles[i])
-        elif i == 3:
-            joint_tf.RotateX(angles[i])
-        elif i == 4:
-            joint_tf.RotateY(angles[i])
-        elif i == 5:
-            joint_tf.RotateX(angles[i])  
 
 
 def build_robot_actors(renderer):
@@ -1962,44 +1975,6 @@ def set_vtk_topmost_delayed(render_window, root_widget):
     import threading
     threading.Thread(target=keep_on_top, daemon=True).start()
 
-def set_vtk_topmost_delayed(render_window, root_widget):
-    '''Continuously keep VTK window on top using window title'''
-    def keep_on_top():
-        import time
-        import platform
-        time.sleep(0.5)  # Initial delay for window creation
-        
-        attempt = 0
-        while RUN['vtk_running']:
-            try:
-                if platform.system() == 'Windows':
-                    import win32gui
-                    import win32con
-                    
-                    # Find window by title
-                    hwnd = win32gui.FindWindow(None, "AR4 Virtual Robot Viewer")
-                    
-                    # Debug output every 10 attempts (every 3 seconds)
-                    if attempt % 10 == 0:
-                        print(f"[VTK Topmost Debug] Attempt {attempt}: hwnd={hwnd}")
-                    
-                    if hwnd and hwnd != 0:
-                        result = win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0,
-                                            win32con.SWP_NOMOVE | win32con.SWP_NOSIZE | win32con.SWP_NOACTIVATE)
-                        if attempt % 10 == 0:
-                            print(f"[VTK Topmost Debug] SetWindowPos result: {result}")
-                    else:
-                        if attempt % 10 == 0:
-                            print(f"[VTK Topmost Debug] Window not found!")
-                    
-                    attempt += 1
-            except Exception as e:
-                print(f"[VTK Topmost Debug] Error: {e}")
-            time.sleep(0.3)  # Re-apply every 300ms
-    
-    # Run in a thread to not block
-    import threading
-    threading.Thread(target=keep_on_top, daemon=True).start()
 
 def update_stl_transform():
     name = stl_name_var.get()
@@ -2062,29 +2037,6 @@ def import_stl_file():
     imported_actors[filename] = actor
 
 
-def load_stl_into_scene(stl_path, renderer, render_window):
-    reader = vtk.vtkSTLReader()
-    reader.SetFileName(stl_path)
-    reader.Update()
-
-    mapper = vtk.vtkPolyDataMapper()
-    mapper.SetInputConnection(reader.GetOutputPort())
-
-    actor = vtk.vtkActor()
-    actor.SetMapper(mapper)
-    actor.GetProperty().SetColor(0.254, 0.41, 0.882)  
-
-    actor.SetPosition(0, 0, 0)  # Adjust as needed
-
-    renderer.AddActor(actor)
-    RUN['render_window'].Render()
-
-   
-    
-
-
-
-
 ###############################################################################################################################################################
 ### STARTUP DEFS ################################################################################################################# 
 ###############################################################################################################################################################
@@ -2140,6 +2092,7 @@ def startup_with_spinner(root, timeout=10.0):
     try: spinner.grab_release()
     except: pass
     spinner.destroy()
+    _schedule_mac_theme_refresh()
 
     if q.empty():
         logger.error("UNABLE TO ESTABLISH COMMUNICATIONS WITH TEENSY 4.1 CONTROLLER (timed out after %.1fs)", timeout)
@@ -2172,6 +2125,95 @@ def startup():
 ###############################################################################################################################################################
 # Change of field to support automatic comm detection and drop down
 # Added exception output to log window
+def _aux_serial_port(port_value):
+  """Resolve aux serial port name for the current OS."""
+  val = str(port_value).strip()
+  if CE['Platform']['IS_WINDOWS']:
+    return val if val.upper().startswith("COM") else f"COM{val}"
+  return val
+
+
+def _make_theme_button(parent, text, command, *, bootstyle="secondary"):
+  """ttkbootstrap buttons render reliably on macOS; tk.Button idle text often vanishes."""
+  if CE["Platform"]["IS_DARWIN"]:
+    return ttk_bootstrap.Button(parent, text=text, command=command, bootstyle=bootstyle)
+  return Button(parent, text=text, command=command)
+
+
+def _make_tool_button(parent, text="", command=None, width=None, image=None, bootstyle="secondary", **extra):
+  """Jog/play controls: tk.Button text is invisible on macOS until pressed."""
+  if CE["Platform"]["IS_DARWIN"]:
+    kw = dict(bootstyle=bootstyle)
+    if text:
+      kw["text"] = text
+    if command is not None:
+      kw["command"] = command
+    if width is not None:
+      kw["width"] = width
+    kw.update(extra)
+    btn = ttk_bootstrap.Button(parent, **kw)
+    if image is not None:
+      btn.configure(image=image)
+      btn.image = image
+    return btn
+  kw = {}
+  if text:
+    kw["text"] = text
+  if command is not None:
+    kw["command"] = command
+  if width is not None:
+    kw["width"] = width
+  if image is not None:
+    kw["image"] = image
+  kw.update(extra)
+  return Button(parent, **kw)
+
+
+def _make_ttk_button(parent, text, command=None, *, style=None, width=None, bootstyle=None):
+  """Main Controls action buttons — use ttkbootstrap on macOS."""
+  if CE["Platform"]["IS_DARWIN"]:
+    bs = bootstyle or "secondary"
+    if style == "Online.TButton":
+      bs = "success-outline"
+    elif style == "Offline.TButton":
+      bs = "warning"
+    kw = dict(text=text, command=command, bootstyle=bs)
+    if width is not None:
+      kw["width"] = width
+    return ttk_bootstrap.Button(parent, **kw)
+  kw = dict(text=text, command=command)
+  if style is not None:
+    kw["style"] = style
+  if width is not None:
+    kw["width"] = width
+  return ttk.Button(parent, **kw)
+
+
+def _safe_theme_use(style, theme_name):
+  """Switch ttkbootstrap theme without crashing on Combobox popdowns not yet created."""
+  try:
+    if style.theme_use() != theme_name:
+      style.theme_use(theme_name)
+  except tk.TclError:
+    pass
+
+
+def _make_dropdown(parent, variable, values, command=None, width=None):
+  """Use ttkbootstrap Combobox on macOS instead of tk/ttk OptionMenu (unreadable in dark mode)."""
+  vals = list(values) if values else ["None"]
+  if CE["Platform"]["IS_DARWIN"]:
+    kw = dict(textvariable=variable, values=vals, state="readonly")
+    if width is not None:
+      kw["width"] = width
+    widget = ttk_bootstrap.Combobox(parent, **kw)
+    if command is not None:
+      widget.bind("<<ComboboxSelected>>", lambda _e: command())
+    return widget
+  if command is not None:
+    return tk.OptionMenu(parent, variable, vals[0], *vals, command=command)
+  return tk.OptionMenu(parent, variable, vals[0], *vals)
+
+
 def setCom(misc=None):  # Requires an input parameter for element use / it's unused
   # global RUN['ser']
   #Curtime = datetime.now().strftime("%B %d %Y - %I:%M%p")
@@ -2209,6 +2251,7 @@ def setCom(misc=None):  # Requires an input parameter for element use / it's unu
       pass
 
     startup_with_spinner(root)  # if this raises, we’ll close port in except block below
+    _schedule_mac_theme_refresh()
 
     # persist log view
     value = tab8.ElogView.get(0, END)
@@ -2236,6 +2279,7 @@ def setCom(misc=None):  # Requires an input parameter for element use / it's unu
       pickle.dump(value, open("ErrorLog", "wb"))
     except Exception:
       pass
+    _schedule_mac_theme_refresh()
 
 
 def setCom2(misc=None): # Requires and input parameter for element use / its unused
@@ -2260,30 +2304,209 @@ def setCom2(misc=None): # Requires and input parameter for element use / its unu
     #tab8.ElogView.insert(END, Curtime+f" - Error: {e}")
     #almStatusLab.config(text="UNABLE TO ESTABLISH COMMUNICATIONS WITH ARDUINO IO BOARD", style="Alarm.TLabel")
     #almStatusLab2.config(text="UNABLE TO ESTABLISH COMMUNICATIONS WITH ARDUINO IO BOARD", style="Alarm.TLabel")
-    logger.error(f"UNABLE TO ESTABLISH COMMUNICATIONS WITH ARDUINO IO BOARD")
+    logger.error("UNABLE TO ESTABLISH COMMUNICATIONS WITH ARDUINO IO BOARD")
     #tab8.ElogView.insert(END, Curtime+" - UNABLE TO ESTABLISH COMMUNICATIONS WITH ARDUINO IO BOARD")
     value=tab8.ElogView.get(0,END)
     pickle.dump(value,open("ErrorLog","wb"))
     
+def _theme_widget_palette(light):
+  if light:
+    return {
+      "bg": "#f8f9fa", "fg": "#212529",
+      "btn_bg": "#e9ecef", "btn_fg": "#212529",
+      "active_bg": "#dee2e6", "active_fg": "#212529",
+      "entry_bg": "#ffffff", "entry_fg": "#212529",
+      "mb_bg": "#ffffff", "mb_fg": "#212529",
+      "menu_bg": "#ffffff", "menu_fg": "#212529",
+      "combo_field": "#ffffff",
+    }
+  return {
+    "bg": "#212529", "fg": "#f8f9fa",
+    "btn_bg": "#495057", "btn_fg": "#f8f9fa",
+    "active_bg": "#6c757d", "active_fg": "#ffffff",
+    "entry_bg": "#495057", "entry_fg": "#f8f9fa",
+    "mb_bg": "#495057", "mb_fg": "#f8f9fa",
+    "menu_bg": "#343a40", "menu_fg": "#f8f9fa",
+    "combo_field": "#495057",
+  }
+
+
+def _apply_theme_widget_colors(light=True):
+  """Force readable tk/ttk colors on macOS (idle buttons/menus ignore ttkbootstrap)."""
+  if not CE["Platform"]["IS_DARWIN"]:
+    return
+
+  c = _theme_widget_palette(light)
+  for pattern, value in (
+    ("*background", c["bg"]),
+    ("*foreground", c["fg"]),
+    ("*Button.background", c["btn_bg"]),
+    ("*Button.foreground", c["btn_fg"]),
+    ("*Button.activeBackground", c["active_bg"]),
+    ("*Button.activeForeground", c["active_fg"]),
+    ("*Button.highlightBackground", c["btn_bg"]),
+    ("*Button.disabledForeground", "#adb5bd"),
+    ("*Checkbutton.background", c["bg"]),
+    ("*Checkbutton.foreground", c["fg"]),
+    ("*Checkbutton.selectColor", c["btn_bg"]),
+    ("*Radiobutton.background", c["bg"]),
+    ("*Radiobutton.foreground", c["fg"]),
+    ("*Entry.background", c["entry_bg"]),
+    ("*Entry.foreground", c["entry_fg"]),
+    ("*Entry.insertBackground", c["entry_fg"]),
+    ("*Menubutton.background", c["mb_bg"]),
+    ("*Menubutton.foreground", c["mb_fg"]),
+    ("*Menubutton.activeBackground", c["active_bg"]),
+    ("*Menubutton.activeForeground", c["active_fg"]),
+    ("*Menu.background", c["menu_bg"]),
+    ("*Menu.foreground", c["menu_fg"]),
+    ("*Menu.activeBackground", c["active_bg"]),
+    ("*Menu.activeForeground", c["active_fg"]),
+    ("*Menu.selectColor", c["active_bg"]),
+  ):
+    root.option_add(pattern, value, 100)
+
+  if hasattr(root, "style"):
+    style = root.style
+    style.configure(
+      "TButton",
+      background=c["btn_bg"], foreground=c["btn_fg"],
+      bordercolor=c["btn_bg"], padding=(5, 3, 5, 3),
+    )
+    style.map(
+      "TButton",
+      background=[("active", c["active_bg"]), ("!active", c["btn_bg"]), ("disabled", "#6c757d")],
+      foreground=[("active", c["active_fg"]), ("!active", c["btn_fg"]), ("disabled", "#adb5bd")],
+    )
+    style.configure(
+      "TMenubutton",
+      background=c["mb_bg"], foreground=c["mb_fg"],
+      bordercolor=c["mb_bg"], arrowcolor=c["mb_fg"],
+      padding=(5, 3, 5, 3),
+    )
+    style.map(
+      "TMenubutton",
+      background=[("active", c["active_bg"]), ("!active", c["mb_bg"])],
+      foreground=[("active", c["active_fg"]), ("!active", c["mb_fg"])],
+    )
+    style.configure(
+      "TCombobox",
+      fieldbackground=c["combo_field"], background=c["btn_bg"],
+      foreground=c["btn_fg"], arrowcolor=c["btn_fg"],
+    )
+    style.map(
+      "TCombobox",
+      fieldbackground=[("readonly", c["combo_field"]), ("!disabled", c["combo_field"])],
+      foreground=[("readonly", c["btn_fg"]), ("!disabled", c["btn_fg"])],
+    )
+    style.configure("TLabel", background=c["bg"], foreground=c["fg"])
+    style.configure("TLabelframe", background=c["bg"], foreground=c["fg"])
+    style.configure("TLabelframe.Label", background=c["bg"], foreground=c["fg"])
+    style.configure("TFrame", background=c["bg"])
+    style.configure("TNotebook", background=c["bg"])
+    style.configure("TNotebook.Tab", background=c["btn_bg"], foreground=c["btn_fg"])
+    style.map(
+      "TNotebook.Tab",
+      background=[("selected", c["active_bg"]), ("!selected", c["btn_bg"])],
+      foreground=[("selected", c["active_fg"]), ("!selected", c["btn_fg"])],
+    )
+
+  def _walk(w):
+    for child in w.winfo_children():
+      try:
+        cls = child.winfo_class()
+        if cls == "Button":
+          child.configure(
+            bg=c["btn_bg"], fg=c["btn_fg"],
+            activebackground=c["active_bg"], activeforeground=c["active_fg"],
+            disabledforeground="#adb5bd",
+            highlightbackground=c["btn_bg"], highlightcolor=c["btn_bg"],
+          )
+        elif cls == "Menubutton":
+          child.configure(
+            bg=c["mb_bg"], fg=c["mb_fg"],
+            activebackground=c["active_bg"], activeforeground=c["active_fg"],
+            highlightbackground=c["mb_bg"], highlightcolor=c["mb_bg"],
+          )
+          menu = child.cget("menu")
+          if menu:
+            child.nametowidget(menu).configure(
+              bg=c["menu_bg"], fg=c["menu_fg"],
+              activebackground=c["active_bg"], activeforeground=c["active_fg"],
+            )
+        elif cls in ("Checkbutton", "Radiobutton"):
+          child.configure(
+            bg=c["bg"], fg=c["fg"], selectcolor=c["btn_bg"],
+            activebackground=c["bg"], activeforeground=c["fg"],
+          )
+        elif cls == "Entry":
+          child.configure(
+            bg=c["entry_bg"], fg=c["entry_fg"],
+            insertbackground=c["entry_fg"],
+            highlightbackground=c["entry_bg"], highlightcolor=c["entry_bg"],
+          )
+      except tk.TclError:
+        pass
+      _walk(child)
+
+  try:
+    root.configure(bg=c["bg"])
+    _walk(root)
+  except tk.TclError:
+    pass
+
+
+def _configure_mac_ttk_button_styles(style, light):
+  """Named ttk button styles need explicit bg/fg on macOS (not only TButton)."""
+  c = _theme_widget_palette(light)
+  for name, fg in (
+    ("TButton", c["btn_fg"]),
+    ("Online.TButton", c["btn_fg"]),
+    ("Offline.TButton", "#198754"),
+    ("AlarmBut.TButton", "#dc3545"),
+  ):
+    opts = dict(background=c["btn_bg"], foreground=fg, bordercolor=c["btn_bg"])
+    if name != "TButton":
+      opts["font"] = ("Arial", 8, "bold")
+    style.configure(name, **opts)
+    style.map(
+      name,
+      background=[("active", c["active_bg"]), ("!active", c["btn_bg"])],
+      foreground=[("active", c["active_fg"]), ("!active", fg)],
+    )
+
+
+def _refresh_mac_theme():
+  """Re-apply colors after modal dialogs / serial connect (macOS resets idle widget fg)."""
+  if not CE["Platform"]["IS_DARWIN"]:
+    return
+  light = CAL.get("curTheme", 0) == 1
+  if hasattr(root, "style"):
+    _configure_mac_ttk_button_styles(root.style, light)
+  _apply_theme_widget_colors(light=light)
+
+
+def _schedule_mac_theme_refresh():
+  if not CE["Platform"]["IS_DARWIN"]:
+    return
+  root.after_idle(_refresh_mac_theme)
+  root.after(200, _refresh_mac_theme)
+  root.after(800, _refresh_mac_theme)
+
+
 def darkTheme():
   CAL['curTheme'] = 0
-  # Use the existing style instance and switch theme
-  if hasattr(root, 'style'):
-    style = root.style
-    style.theme_use("darkly")
-  else:
-    style = BootstrapStyle(theme="darkly")
-    root.style = style
+  # Use the existing style instance and switch theme (ttkbootstrap themes only; not "clam")
+  style = getattr(root, "style", None) or BootstrapStyle(theme="darkly")
+  root.style = style
+  _safe_theme_use(style, "darkly")
   
   # Configure custom styles for the darkly theme
   style.configure("Alarm.TLabel", foreground="#dc3545", font = ('Arial','10','bold'))  # Bootstrap danger color
   style.configure("Warn.TLabel", foreground="#fd7e14", font = ('Arial','10','bold'))   # Bootstrap warning color
   style.configure("OK.TLabel", foreground="#198754", font = ('Arial','10','bold'))     # Bootstrap success color
   style.configure("Jointlim.TLabel", foreground="#0dcaf0", font = ('Arial','8'))      # Bootstrap info color
-  style.configure('AlarmBut.TButton', foreground ='#dc3545')                          # Bootstrap danger color
   style.configure('Frame1.TFrame', background='#ffffff')
-  style.configure("Offline.TButton", foreground="#198754", font = ('Arial','8','bold'))  # Bootstrap success color
-  style.configure("Online.TButton")
   # Configure Entry widgets for better alignment with buttons
   style.configure("TEntry", 
                   fieldbackground="#495057",  # Dark background for darkly theme
@@ -2291,36 +2514,40 @@ def darkTheme():
                   insertcolor="#ffffff",      # White cursor
                   padding=(1, 0, 1, 0))      # More aggressive padding reduction: left, top, right, bottom
   
-  # Configure Button widgets for subtle size reduction
-  style.configure("TButton", 
-                  padding=(5, 3, 5, 3))     # Very subtle padding reduction: just slightly smaller than default
-  
-  # Configure OptionMenu widgets to match button proportions
-  style.configure("TMenubutton", 
-                  padding=(5, 3, 5, 3))     # Match button padding for proportional scaling
+  c = _theme_widget_palette(False)
+  style.configure("TButton", background=c["btn_bg"], foreground=c["btn_fg"],
+                  padding=(5, 3, 5, 3))
+  style.configure("TMenubutton", background=c["mb_bg"], foreground=c["mb_fg"],
+                  padding=(5, 3, 5, 3))
+  _configure_mac_ttk_button_styles(style, light=False)
+  _apply_theme_widget_colors(light=False)
+  if CE["Platform"]["IS_DARWIN"]:
+    try:
+      darkBut.configure(bootstyle="primary")
+      lightBut.configure(bootstyle="secondary-outline")
+      _bs = "outline-light"
+      for _n in (
+        "TXjogNegBut", "TXjogPosBut", "TYjogNegBut", "TYjogPosBut",
+        "TZjogNegBut", "TZjogPosBut", "TRzjogNegBut", "TRzjogPosBut",
+        "TRyjogNegBut", "TRyjogPosBut", "TRxjogNegBut", "TRxjogPosBut",
+      ):
+        globals()[_n].configure(bootstyle=_bs)
+    except tk.TclError:
+      pass
 
 
 def lightTheme():
   CAL['curTheme'] = 1
-  # Use the existing style instance and switch theme
-  if hasattr(root, 'style'):
-    style = root.style
-    style.theme_use("flatly")  # Changed to sandstone theme
-  else:
-    style = BootstrapStyle(theme="flatly")  # Changed to sandstone theme
-    root.style = style
+  style = getattr(root, "style", None) or BootstrapStyle(theme="flatly")
+  root.style = style
+  _safe_theme_use(style, "flatly")
   
   # Configure custom styles for the light theme
   style.configure("Alarm.TLabel", foreground="#dc3545", font = ('Arial','10','bold'))  # Bootstrap danger color
   style.configure("Warn.TLabel", foreground="#fd7e14", font = ('Arial','10','bold'))   # Bootstrap warning color
   style.configure("OK.TLabel", foreground="#198754", font = ('Arial','10','bold'))     # Bootstrap success color
   style.configure("Jointlim.TLabel", foreground="#0d6efd", font = ('Arial','8'))      # Bootstrap primary color
-  style.configure('AlarmBut.TButton', foreground ='#dc3545')                          # Bootstrap danger color
   style.configure('Frame1.TFrame', background='#000000')
-  style.configure("Offline.TButton", foreground="#fd7e14")                            # Bootstrap warning color
-  style.configure("Online.TButton", foreground="#000000")
-  style.configure("Offline.TButton", foreground="#198754", font = ('Arial','8','bold'))  # Bootstrap success color
-  style.configure("Online.TButton")
   # Configure Entry widgets for better alignment with buttons
   style.configure("TEntry", 
                   fieldbackground="#ffffff",  # White background for light theme
@@ -2328,14 +2555,25 @@ def lightTheme():
                   insertcolor="#000000",      # Black cursor
                   padding=(1, 0, 1, 0))      # More aggressive padding reduction: left, top, right, bottom
   
-  # Configure Button widgets for subtle size reduction
-  style.configure("TButton", 
-                  padding=(5, 3, 5, 3))     # Very subtle padding reduction: just slightly smaller than default
-  
-  # Configure OptionMenu widgets to match button proportions
-  style.configure("TMenubutton", 
-                  padding=(5, 3, 5, 3))     # Match button padding for proportional scaling
-
+  c = _theme_widget_palette(True)
+  style.configure("TButton", background=c["btn_bg"], foreground=c["btn_fg"],
+                  padding=(5, 3, 5, 3))
+  style.configure("TMenubutton", background=c["mb_bg"], foreground=c["mb_fg"],
+                  padding=(5, 3, 5, 3))
+  _configure_mac_ttk_button_styles(style, light=True)
+  _apply_theme_widget_colors(light=True)
+  if CE["Platform"]["IS_DARWIN"]:
+    try:
+      lightBut.configure(bootstyle="primary")
+      darkBut.configure(bootstyle="secondary-outline")
+      for _n in (
+        "TXjogNegBut", "TXjogPosBut", "TYjogNegBut", "TYjogPosBut",
+        "TZjogNegBut", "TZjogPosBut", "TRzjogNegBut", "TRzjogPosBut",
+        "TRyjogNegBut", "TRyjogPosBut", "TRxjogNegBut", "TRxjogPosBut",
+      ):
+        globals()[_n].configure(bootstyle="secondary")
+    except tk.TclError:
+      pass
 
 
 ###############################################################################################################################################################  
@@ -2564,12 +2802,7 @@ def executeRow():
     if (RUN['moveInProc'] == 1):
       RUN['moveInProc'] = 2
     command = "TL\n" 
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.05)
-    response = str(RUN['ser'].readline().strip(),'utf-8')
+    response = send_command(command, 0.05)
     manEntryField.delete(0, 'end')
     manEntryField.insert(0,response)
 
@@ -2596,12 +2829,7 @@ def executeRow():
     if (RUN['moveInProc'] == 1):
       RUN['moveInProc'] = 2
     command = "RE\n" 
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.05)
-    response = str(RUN['ser'].readline().strip(),'utf-8')
+    response = send_command(command, 0.05)
     manEntryField.delete(0, 'end')
     manEntryField.insert(0,response)
 
@@ -2685,7 +2913,7 @@ def executeRow():
     charNum = int(command[charIndex+6:])
     try:
       # global RUN['ser3']    
-      port = "COM" + comNum   
+      port = _aux_serial_port(comNum)
       baud = 9600    
       RUN['ser3'] = serial.Serial(port,baud,timeout=10)
     except:
@@ -3395,15 +3623,10 @@ def executeRow():
     DECspd = command[DECspdIndex+4:ACCrampIndex]
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3465,15 +3688,10 @@ def executeRow():
     DECspd = command[DECspdIndex+4:ACCrampIndex]
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3530,15 +3748,10 @@ def executeRow():
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
     visRot = VisRetAngleEntryField.get()
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "MV"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Vr"+visRot+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3588,15 +3801,10 @@ def executeRow():
     DECspd = command[DECspdIndex+4:ACCrampIndex]
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3643,15 +3851,10 @@ def executeRow():
     DECspd = command[DECspdIndex+4:ACCrampIndex]
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3702,16 +3905,11 @@ def executeRow():
     ACCramp = command[ACCrampIndex+4:RoundingIndex]
     Rounding = command[RoundingIndex+5:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     DisWrist = str(CAL['DisableWristRotVal'].get())
     command = "ML"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"Rnd"+Rounding+"W"+RUN['WC']+"Lm"+LoopMode+"Q"+DisWrist+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3761,15 +3959,10 @@ def executeRow():
     DECspd = command[DECspdIndex+4:ACCrampIndex]
     ACCramp = command[ACCrampIndex+4:WristConfIndex]
     RUN['WC'] = command[WristConfIndex+3:]
-    LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+    LoopMode = get_loop_mode()
     command = "RJ"+"A"+J1Val+"B"+J2Val+"C"+J3Val+"D"+J4Val+"E"+J5Val+"F"+J6Val+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     if not RUN['vtk_running']:
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3874,14 +4067,9 @@ def executeRow():
       #move arc command
       if RUN['vtk_running']:
         almStatusLab.config(text="Arc move not yet programmed for virtual robot playback", style="Alarm.TLabel")
-      LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+      LoopMode = get_loop_mode()
       command = "MA"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"Ex"+Xend+"Ey"+Yend+"Ez"+Zend+"Tr"+trVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       if (response[:1] == 'E'):
         ErrorHandler(response)   
       else:
@@ -3974,7 +4162,7 @@ def executeRow():
       Yend = command[yIndex+3:zIndex]
       Zend = command[zIndex+3:rzIndex]
       #move j to the beginning (second or mid point is start of circle)
-      LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+      LoopMode = get_loop_mode()
       command = "MJ"+"X"+Xmid+"Y"+Ymid+"Z"+Zmid+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"Tr"+trVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
       RUN['ser'].write(command.encode())
       RUN['ser'].flushInput()
@@ -3984,14 +4172,9 @@ def executeRow():
       start = time.time()
       if RUN['vtk_running']:
         almStatusLab.config(text="Circle move not yet programmed for virtual robot playback", style="Alarm.TLabel")
-      LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+      LoopMode = get_loop_mode()
       command = "MC"+"Cx"+RUN['xVal']+"Cy"+RUN['yVal']+"Cz"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"Bx"+Xmid+"By"+Ymid+"Bz"+Zmid+"Px"+Xend+"Py"+Yend+"Pz"+Zend+"Tr"+trVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-      cmdSentEntryField.delete(0, 'end')
-      cmdSentEntryField.insert(0,command)
-      RUN['ser'].write(command.encode())
-      RUN['ser'].flushInput()
-      time.sleep(.1)
-      response = str(RUN['ser'].readline().strip(),'utf-8')
+      response = send_command(command)
       end = time.time()
       #manEntryField.delete(0, 'end')
       #manEntryField.insert(0,end-start) 
@@ -4022,12 +4205,7 @@ def executeRow():
     if (RUN['moveInProc'] == 1):
       RUN['moveInProc'] = 2
     command = "SS\n" 
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.1)
-    response = str(RUN['ser'].readline().strip(),'utf-8')
+    response = send_command(command)
     if (response[:1] == 'E'):
       ErrorHandler(response)   
     else:
@@ -4936,7 +5114,6 @@ def J1jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -4946,11 +5123,8 @@ def J1jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+str(float(CAL['J1AngCur'])-value)+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0])-value)+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -4972,7 +5146,6 @@ def J1jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -4982,11 +5155,8 @@ def J1jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+str(float(CAL['J1AngCur'])+value)+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0])+value)+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5008,7 +5178,6 @@ def J2jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5018,11 +5187,8 @@ def J2jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+str(float(CAL['J2AngCur'])-value)+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1]-value)+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5045,7 +5211,6 @@ def J2jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5055,11 +5220,8 @@ def J2jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+str(float(CAL['J2AngCur'])+value)+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1]+value)+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5080,7 +5242,6 @@ def J3jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5090,11 +5251,8 @@ def J3jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+str(float(CAL['J3AngCur'])-value)+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2]-value)+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5115,7 +5273,6 @@ def J3jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5125,11 +5282,8 @@ def J3jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+str(float(CAL['J3AngCur'])+value)+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2]+value)+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5150,7 +5304,6 @@ def J4jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5160,11 +5313,8 @@ def J4jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+str(float(CAL['J4AngCur'])-value)+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3]-value)+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5185,7 +5335,6 @@ def J4jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5195,11 +5344,8 @@ def J4jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+str(float(CAL['J4AngCur'])+value)+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3]+value)+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5220,7 +5366,6 @@ def J5jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5230,11 +5375,8 @@ def J5jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+str(float(CAL['J5AngCur'])-value)+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4]-value)+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5255,7 +5397,6 @@ def J5jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5265,11 +5406,8 @@ def J5jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+str(float(CAL['J5AngCur'])+value)+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4]+value)+"F"+str(RUN['VR_angles'][5])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5290,7 +5428,6 @@ def J6jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5300,11 +5437,8 @@ def J6jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+str(float(CAL['J6AngCur'])-value)+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5]-value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5325,7 +5459,6 @@ def J6jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5335,11 +5468,8 @@ def J6jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+str(float(CAL['J6AngCur'])+value)+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   commandVR = "RJ"+"A"+str(float(RUN['VR_angles'][0]))+"B"+str(RUN['VR_angles'][1])+"C"+str(RUN['VR_angles'][2])+"D"+str(RUN['VR_angles'][3])+"E"+str(RUN['VR_angles'][4])+"F"+str(RUN['VR_angles'][5]+value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   #send command to virtual robot
@@ -5348,233 +5478,6 @@ def J6jogPos(value):
     cmdSentEntryField.delete(0, 'end')
     cmdSentEntryField.insert(0, command)
     start_send_serial_thread(command)
-
-
-
-
-def J7jogNeg(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(float(CAL['J7PosCur'])-value)+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response)
-
-def J7jogPos(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(float(CAL['J7PosCur'])+value)+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response) 
-
-
-
-def J8jogNeg(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(float(CAL['J8PosCur'])-value)+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response)
-
-
-
-def J8jogPos(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(float(CAL['J8PosCur'])+value)+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response)  
-
-
-def J9jogNeg(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(float(CAL['J9PosCur'])-value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response)
-
-
-
-def J9jogPos(value):
-  # global RUN['xboxUse']
-  checkSpeedVals()
-  if RUN['xboxUse'] != 1:
-    almStatusLab.config(text="SYSTEM READY",  style="OK.TLabel")
-    almStatusLab2.config(text="SYSTEM READY",  style="OK.TLabel")
-  speedtype = speedOption.get()
-  #dont allow mm/sec - switch to percent
-  if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
-    speedPrefix = "Sp" 
-    speedEntryField.delete(0, 'end')
-    speedEntryField.insert(0,"50")
-  #seconds
-  if(speedtype == "Seconds"):
-    speedPrefix = "Ss"
-  #percent
-  if(speedtype == "Percent"):
-    speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
-  command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(float(CAL['J9PosCur'])+value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  RUN['ser'].write(command.encode())
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)    
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
-  if (response[:1] == 'E'):
-    ErrorHandler(response)    
-  else:
-    displayPosition(response)        
-
 
 
 def start_live_joint_jog_thread(command):
@@ -5600,18 +5503,14 @@ def LiveJointJog(value):
   speedtype = speedOption.get()
   #dont allow mm/sec or sec - switch to percent
   if(speedtype == "mm per Sec" or speedtype == "Seconds"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"25")
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   #!! WC isn't defined prior to use here, at least sometimes
   RUN['WC'] = locals().get("RUN['WC']", "")
   ############
@@ -5647,18 +5546,14 @@ def LiveCarJog(value):
   speedtype = speedOption.get()
   #dont allow mm/sec or sec - switch to percent
   if(speedtype == "mm per Sec" or speedtype == "Seconds"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"25")
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "LC"+"V"+str(value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   start_live_cartesian_jog_thread(command)
   if not RUN['offlineMode']:
@@ -5689,7 +5584,6 @@ def LiveToolJog(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5699,11 +5593,8 @@ def LiveToolJog(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "LT"+"V"+str(value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
   start_live_tool_jog_thread(command)
   if not RUN['offlineMode']:
@@ -5748,40 +5639,6 @@ def wait_until_all_locks_free(min_hold_time, timeout=120):
 
         time.sleep(0.01)  # poll at 10ms intervals
 
-def wait_until_virtual_locks_free(min_hold_time, timeout=5):
-    """
-    Wait until all critical locks have been free for at least `min_hold_time` seconds.
-    Timeout after `timeout` seconds.
-    """
-    start_time = time.time()
-    stable_start = None
-
-    while True:
-        now = time.time()
-
-        # Check all lock statuses
-        all_free = not (
-            live_jog_lock.locked() or
-            live_cartesian_lock.locked() or
-            drive_lock.locked()
-        )
-
-        if all_free:
-            if stable_start is None:
-                stable_start = now  # begin stability window
-            elif now - stable_start >= min_hold_time:
-                return  # done waiting
-        else:
-            stable_start = None  # reset stability window if any lock is active
-
-        if now - start_time > timeout:
-            logger.warning("Timeout waiting for locks to be free.")
-            return
-
-        time.sleep(0.01)  # poll at 10ms intervals
-
-
-
 
 def StopJog(self):
   #global liveJog
@@ -5816,7 +5673,6 @@ def J7jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5826,11 +5682,8 @@ def J7jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(float(CAL['J7PosCur'])-value)+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -5852,7 +5705,6 @@ def J7jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5862,11 +5714,8 @@ def J7jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(float(CAL['J7PosCur'])+value)+"J8"+str(CAL['J8PosCur'])+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -5889,7 +5738,6 @@ def J8jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5899,11 +5747,8 @@ def J8jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(float(CAL['J8PosCur'])-value)+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -5925,7 +5770,6 @@ def J8jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5935,11 +5779,8 @@ def J8jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(float(CAL['J8PosCur'])+value)+"J9"+str(CAL['J9PosCur'])+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -5963,7 +5804,6 @@ def J9jogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -5973,11 +5813,8 @@ def J9jogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(float(CAL['J9PosCur'])-value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -5999,7 +5836,6 @@ def J9jogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to percent
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Sp" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6009,11 +5845,8 @@ def J9jogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "RJ"+"A"+CAL['J1AngCur']+"B"+CAL['J2AngCur']+"C"+CAL['J3AngCur']+"D"+CAL['J4AngCur']+"E"+CAL['J5AngCur']+"F"+CAL['J6AngCur']+"J7"+str(CAL['J7PosCur'])+"J8"+str(CAL['J8PosCur'])+"J9"+str(float(CAL['J9PosCur'])+value)+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n" 
   RUN['ser'].write(command.encode())
   cmdSentEntryField.delete(0, 'end')
@@ -6047,10 +5880,7 @@ def XjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = str(float(CAL['XcurPos']) - value)
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6060,7 +5890,7 @@ def XjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6102,10 +5932,7 @@ def YjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = str(float(CAL['YcurPos']) - value)
   RUN['zVal'] = CAL['ZcurPos']
@@ -6115,7 +5942,7 @@ def YjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6157,10 +5984,7 @@ def ZjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = str(float(CAL['ZcurPos']) - value)
@@ -6170,7 +5994,7 @@ def ZjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6208,10 +6032,7 @@ def RxjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6221,7 +6042,7 @@ def RxjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6260,10 +6081,7 @@ def RyjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6273,7 +6091,7 @@ def RyjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6311,10 +6129,7 @@ def RzjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6324,7 +6139,7 @@ def RzjogNeg(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6362,10 +6177,7 @@ def XjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = str(float(CAL['XcurPos']) + value)
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6375,7 +6187,7 @@ def XjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6413,10 +6225,7 @@ def YjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = str(float(CAL['YcurPos']) + value)
   RUN['zVal'] = CAL['ZcurPos']
@@ -6426,7 +6235,7 @@ def YjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6465,10 +6274,7 @@ def ZjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = str(float(CAL['ZcurPos']) + value)
@@ -6478,7 +6284,7 @@ def ZjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6517,10 +6323,7 @@ def RxjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6530,7 +6333,7 @@ def RxjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6568,10 +6371,7 @@ def RyjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6581,7 +6381,7 @@ def RyjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6619,10 +6419,7 @@ def RzjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
   RUN['xVal'] = CAL['XcurPos']
   RUN['yVal'] = CAL['YcurPos']
   RUN['zVal'] = CAL['ZcurPos']
@@ -6632,7 +6429,7 @@ def RzjogPos(value):
   j7Val = str(CAL['J7PosCur'])
   j8Val = str(CAL['J8PosCur'])
   j9Val = str(CAL['J9PosCur'])
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   if not RUN['offlineMode']:
     command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+j7Val+"J8"+j8Val+"J9"+j9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
     commandVR = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
@@ -6664,7 +6461,6 @@ def TXjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6674,11 +6470,8 @@ def TXjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTX1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6696,7 +6489,6 @@ def TYjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6706,11 +6498,8 @@ def TYjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTY1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6727,7 +6516,6 @@ def TZjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6737,11 +6525,8 @@ def TZjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTZ1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6761,7 +6546,6 @@ def TRxjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6771,11 +6555,8 @@ def TRxjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTW1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6792,7 +6573,6 @@ def TRyjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6802,11 +6582,8 @@ def TRyjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTP1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6823,7 +6600,6 @@ def TRzjogNeg(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6833,11 +6609,8 @@ def TRzjogNeg(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTR1"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6854,7 +6627,6 @@ def TXjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6864,11 +6636,8 @@ def TXjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTX0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6885,7 +6654,6 @@ def TYjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6895,11 +6663,8 @@ def TYjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTY0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6916,7 +6681,6 @@ def TZjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6926,11 +6690,8 @@ def TZjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTZ0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6947,7 +6708,6 @@ def TRxjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6957,11 +6717,8 @@ def TRxjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTW0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -6978,7 +6735,6 @@ def TRyjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -6988,11 +6744,8 @@ def TRyjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTP0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -7009,7 +6762,6 @@ def TRzjogPos(value):
   speedtype = speedOption.get()
   #dont allow mm/sec - switch to sec
   if(speedtype == "mm per Sec"):
-    speedMenu=OptionMenu(tab1, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
     speedPrefix = "Ss" 
     speedEntryField.delete(0, 'end')
     speedEntryField.insert(0,"50")
@@ -7019,11 +6771,8 @@ def TRzjogPos(value):
   #percent
   if(speedtype == "Percent"):
     speedPrefix = "Sp"   
-  Speed = speedEntryField.get() 
-  ACCspd = ACCspeedField.get()
-  DECspd = DECspeedField.get()
-  ACCramp = ACCrampField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  Speed, ACCspd, DECspd, ACCramp = read_speed_fields()
+  LoopMode = get_loop_mode()
   command = "JTR0"+str(value)+speedPrefix+Speed+"G"+ACCspd+"H"+DECspd+"I"+ACCramp+"Lm"+LoopMode+"\n"
   if not RUN['offlineMode']:
     cmdSentEntryField.delete(0, 'end')
@@ -7067,26 +6816,14 @@ def teachInsertBelSelected():
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   if(movetype == "Move Vis"):
     movetype = movetype+" [ PR: "+str(SavePosEntryField.get())+" ]"
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']+" Rz "+CAL['RzcurPos']+" Ry "+CAL['RycurPos']+" Rx "+CAL['RxcurPos']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']              
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close() 
+    save_program_to_file()
   elif(movetype == "Move PR"):
     movetype = movetype+" [ PR: "+str(SavePosEntryField.get())+" ]"
     newPos = movetype + " [*]"+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']          
@@ -7109,13 +6846,7 @@ def teachInsertBelSelected():
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Move J"):
     for name, val in [
         ("XcurPos", CAL['XcurPos']),
@@ -7140,109 +6871,55 @@ def teachInsertBelSelected():
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Move L"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']+" Rz "+CAL['RzcurPos']+" Ry "+CAL['RycurPos']+" Rx "+CAL['RxcurPos']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" Rnd "+Rounding+" $ "+RUN['WC'] 
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Move R"):
     newPos = movetype + " [*] J1 "+CAL['J1AngCur']+" J2 "+CAL['J2AngCur']+" J3 "+CAL['J3AngCur']+" J4 "+CAL['J4AngCur']+" J5 "+CAL['J5AngCur']+" J6 "+CAL['J6AngCur']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']            
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Move A Mid"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']+" Rz "+CAL['RzcurPos']+" Ry "+CAL['RycurPos']+" Rx "+CAL['RxcurPos']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']             
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()	
+    save_program_to_file()
   elif(movetype == "Move A End"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']+" Rz "+CAL['RzcurPos']+" Ry "+CAL['RycurPos']+" Rx "+CAL['RxcurPos']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']             
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()	
+    save_program_to_file()
   elif(movetype == "Move C Center"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']+" Rz "+CAL['RzcurPos']+" Ry "+CAL['RycurPos']+" Rx "+CAL['RxcurPos']+" J7 "+str(CAL['J7PosCur'])+" J8 "+str(CAL['J8PosCur'])+" J9 "+str(CAL['J9PosCur'])+" "+speedPrefix+" "+Speed+" Ac "+ACCspd+ " Dc "+DECspd+" Rm "+ACCramp+" $ "+RUN['WC']              
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Move C Start"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']                 
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()	
+    save_program_to_file()
   elif(movetype == "Move C Plane"):
     newPos = movetype + " [*] X "+CAL['XcurPos']+" Y "+CAL['YcurPos']+" Z "+CAL['ZcurPos']
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Start Spline" or movetype == "End Spline"):
     newPos = movetype              
     tab1.progView.insert(selRow, bytes(newPos + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
   elif(movetype == "Teach PR"):
     PR = str(SavePosEntryField.get())
     SPE6 = "Position Register "+PR+" Element 6 = "+CAL['RxcurPos']         
@@ -7259,13 +6936,7 @@ def teachInsertBelSelected():
     tab1.progView.insert(selRow, bytes(SPE1 + '\n', 'utf-8'))    	
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
 
 def teachReplaceSelected():
   try:
@@ -7360,39 +7031,14 @@ def MBwriteReg():
   MBoutputEntryField.delete(0, 'end')
   MBoutputEntryField.insert(0,response)          
 
-def QueryModbus():
-  #command = "HD"+"\n"
-  command = "MQ"+"\n"
-  RUN['ser'].write(command.encode())
-  RUN['ser'].flushInput()
-  time.sleep(.1) 
-  response = RUN['ser'].readline().decode("utf-8").strip()
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,response)
 
-def FaultReset():
-  command = "FR"+"\n"
-  RUN['ser'].write(command.encode())
-  RUN['ser'].flushInput()
-  time.sleep(.1) 
-  response = str((RUN['ser'].readline().strip(),'utf-8'))
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,response)    
-
-  
 def deleteitem():
   selRow = tab1.progView.curselection()[0]
   selection = tab1.progView.curselection()  
   tab1.progView.delete(selection[0])
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()  
+  save_program_to_file()
   
 def manInsItem():
   try:
@@ -7409,13 +7055,7 @@ def manInsItem():
   curRowEntryField.delete(0, 'end')
   curRowEntryField.insert(0,selRow)
   tab1.progView.itemconfig(selRow, {'fg': 'darkgreen'})
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
   
 def manReplItem():
   #selRow = curRowEntryField.get()
@@ -7425,13 +7065,7 @@ def manReplItem():
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
   tab1.progView.itemconfig(selRow, {'fg': 'darkgreen'})  
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
   
 def waitTime():
   try:
@@ -7446,13 +7080,7 @@ def waitTime():
   tab1.progView.insert(selRow, bytes(newTime + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 
 
@@ -7471,13 +7099,7 @@ def setOutputOn(): #!! Is this used anywhere?
   tab1.progView.insert(selRow, bytes(newOutput + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 '''
 
 #!! Appears Not to be used
@@ -7495,13 +7117,7 @@ def setOutputOff():
   tab1.progView.insert(selRow, bytes(newOutput + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 '''
 
 def tabNumber():
@@ -7517,13 +7133,7 @@ def tabNumber():
   tab1.progView.insert(selRow, bytes(tabins + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 
 
@@ -7543,13 +7153,7 @@ def jumpTab():
   tab1.progView.insert(selRow, bytes(tabjmp + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
  
 def cameraOn():
   try:
@@ -7563,13 +7167,7 @@ def cameraOn():
   tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 def cameraOff():
   try:
@@ -7583,13 +7181,7 @@ def cameraOff():
   tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 
 def IfCMDInsert():
@@ -7680,13 +7272,7 @@ def IfCMDInsert():
     tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()
+    save_program_to_file()
 
 
 
@@ -7734,13 +7320,7 @@ def WaitCMDInsert():
     tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()  
+    save_program_to_file()
 
 
 
@@ -7787,13 +7367,7 @@ def SetCMDInsert():
     tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
     tab1.progView.selection_clear(0, END)
     tab1.progView.select_set(selRow)
-    items = tab1.progView.get(0,END)
-    file_path = path.relpath(ProgEntryField.get())
-    with open(file_path,'w', encoding='utf-8') as f:
-      for item in items:
-        f.write(str(item.strip(), encoding='utf-8'))
-        f.write('\n')
-      f.close()          
+    save_program_to_file()
 
 
 def ReadAuxCom():
@@ -7810,19 +7384,13 @@ def ReadAuxCom():
   tab1.progView.insert(selRow, bytes(servoins + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 
 def TestAuxCom():
   try:
     # global RUN['ser3']    
-    port = "COM" + com3PortEntryField.get()     
+    port = _aux_serial_port(com3PortEntryField.get())
     baud = 9600    
     RUN['ser3'] = serial.Serial(port,baud,timeout=5)
   except:
@@ -7853,13 +7421,7 @@ def Servo():
   tab1.progView.insert(selRow, bytes(servoins + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 def loadProg():
   if getattr(sys, 'frozen', False):
@@ -7934,13 +7496,7 @@ def insertCallProg():
   tab1.progView.insert(selRow, bytes(changeProg + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 def insertGCprog():  
   try:
@@ -7955,13 +7511,7 @@ def insertGCprog():
   tab1.progView.insert(selRow, bytes(GCProg + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()    
+  save_program_to_file()
 
     
 
@@ -7977,13 +7527,7 @@ def insertReturn():
   tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 
 def openText():
@@ -7997,6 +7541,8 @@ def openText():
         subprocess.run(["xdg-open", file_path], check=False)
       except FileNotFoundError:
           logger.error("xdg-open not found. Please install xdg-utils package.")
+    case 'Darwin':
+      subprocess.run(["open", file_path], check=False)
     case _:
       logger.error("Unsupported OS on File Open")
 
@@ -8037,13 +7583,7 @@ def insertvisFind():
   tab1.progView.insert(selRow, bytes(value + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 #!! Appears not to be used
 '''
@@ -8062,13 +7602,7 @@ def IfRegjumpTab():
   tab1.progView.insert(selRow, bytes(tabjmp + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 '''
 
 def insertRegister():  
@@ -8085,13 +7619,7 @@ def insertRegister():
   tab1.progView.insert(selRow, bytes(regIns + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
   
 def storPos():
   try:
@@ -8108,13 +7636,7 @@ def storPos():
   tab1.progView.insert(selRow, bytes(regIns + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
   
 def insCalibrate():  
   try:
@@ -8128,13 +7650,7 @@ def insCalibrate():
   tab1.progView.insert(selRow, bytes(insCal + '\n', 'utf-8')) 
   tab1.progView.selection_clear(0, END)
   tab1.progView.select_set(selRow)
-  items = tab1.progView.get(0,END)
-  file_path = path.relpath(ProgEntryField.get())
-  with open(file_path,'w', encoding='utf-8') as f:
-    for item in items:
-      f.write(str(item.strip(), encoding='utf-8'))
-      f.write('\n')
-    f.close()
+  save_program_to_file()
 
 def progViewselect(e):
   try:
@@ -8355,25 +7871,6 @@ def ClearTestString():
   testRecEntryField.delete(0, 'end')
 '''
 
-def CalcLinDist(X2,Y2,Z2):
-  # global RUN['LineDist']
-  X1 = CAL['XcurPos']
-  Y1 = CAL['YcurPos']
-  Z1 = CAL['ZcurPos']
-  RUN['LineDist'] = (((X2-X1)**2)+((Y2-Y1)**2)+((Z2-Z1)**2))**.5
-  return (RUN['LineDist'])
-
-def CalcLinVect(X2,Y2,Z2):
-  # global RUN['Xv']
-  # global RUN['Yv']
-  # global RUN['Zv']
-  X1 = CAL['XcurPos']
-  Y1 = CAL['YcurPos']
-  Z1 = CAL['ZcurPos']
-  RUN['Xv'] = X2-X1
-  RUN['Yv'] = Y2-Y1
-  RUN['Zv'] = Z2-Z1
-  return (RUN['Xv'],RUN['Yv'],RUN['Zv'])  
 
 ''' not used
 def CalcLinWayPt(CX,CY,CZ,curWayPt,):
@@ -9863,7 +9360,7 @@ def start_vid():
           if (visoptions.get() == camList[i]):
             logger.debug(f"Selected Camera detected on list index: {i}")
             RUN['selectedCam'] = i
-      case "Linux":
+      case "Linux" | "Darwin":
         RUN['selectedCam'] = camMap.get(visoptions.get())
 
     RUN['cap'] = cv2.VideoCapture(RUN['selectedCam'])
@@ -9896,7 +9393,7 @@ def take_pic():
           if (visoptions.get() == camList[i]):
             logger.debug(f"Selected Camera detected on list index: {i}")
             RUN['selectedCam'] = i
-      case "Linux":
+      case "Linux" | "Darwin":
         RUN['selectedCam'] = camMap.get(visoptions.get())
 
     RUN['cap'] = cv2.VideoCapture(RUN['selectedCam']) 
@@ -9985,7 +9482,7 @@ def mask_pic():
           if (visoptions.get() == camList[i]):
             logger.debug(f"Selected Camera detected on list index: {i}")
             RUN['selectedCam'] = i
-      case "Linux":
+      case "Linux" | "Darwin":
         RUN['selectedCam'] = camMap.get(visoptions.get())
 
 
@@ -10616,22 +10113,6 @@ def checkAutoBG():
 ##################################################################################
 
 
-
-
-def gcodeFrame():
-  gcodeframe=Frame(tab7)
-  gcodeframe.place(x=300,y=10)
-  #progframe.pack(side=RIGHT, fill=Y)
-  scrollbar = Scrollbar(gcodeframe) 
-  scrollbar.pack(side=RIGHT, fill=Y)
-  tab7.gcodeView = Listbox(gcodeframe,width=105,height=46, yscrollcommand=scrollbar.set)
-  tab7.gcodeView.bind('<<ListboxSelect>>', gcodeViewselect)
-  time.sleep(.1)
-  tab7.gcodeView.pack()
-  scrollbar.config(command=tab7.gcodeView.yview)
-
-
-
 def gcodeViewselect(e):
   gcodeRow = tab7.gcodeView.curselection()[0]
   GcodCurRowEntryField.delete(0, 'end')
@@ -10691,14 +10172,9 @@ def MoveGcodeStartPos():
   DECspd = "10"
   ACCramp = "100"
   RUN['WC'] = GC_ST_WC_EntryField.get()
-  LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+  LoopMode = get_loop_mode()
   command = "MJ"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"\n"
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)
-  RUN['ser'].write(command.encode())
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
+  response = send_command(command)
   if (response[:1] == 'E'):
     ErrorHandler(response)   
   else:
@@ -10732,12 +10208,7 @@ def GCdelete():
   if(GcodeFilenameField.get() != ""):
     Filename = GcodeFilenameField.get() + ".txt"
     command = "DG"+"Fn"+Filename+"\n"
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.1)
-    response = str(RUN['ser'].readline().strip(),'utf-8')
+    response = send_command(command)
     if (response[:1] == 'E'):
       ErrorHandler(response)   
     else:
@@ -10754,12 +10225,7 @@ def GCdelete():
 
 def GCread(status):
   command = "RG"+"\n"
-  cmdSentEntryField.delete(0, 'end')
-  cmdSentEntryField.insert(0,command)
-  RUN['ser'].write(command.encode())
-  RUN['ser'].flushInput()
-  time.sleep(.1)
-  response = str(RUN['ser'].readline().strip(),'utf-8')
+  response = send_command(command)
   if (response[:1] == 'E'):
     ErrorHandler(response)   
   else:
@@ -10785,12 +10251,7 @@ def GCplayProg(Filename):
     #global estopActive
     Fn = Filename + ".txt"
     command = "PG"+"Fn"+Fn+"\n"
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.1)
-    response = str(RUN['ser'].readline().strip(),'utf-8')
+    response = send_command(command)
     if (response[:1] == 'E'):
       ErrorHandler(response)   
     else:
@@ -10811,12 +10272,7 @@ def GCconvertProg():
   else:
     Filename = GcodeFilenameField.get() + ".txt"
     command = "DG"+"Fn"+Filename+"\n"
-    cmdSentEntryField.delete(0, 'end')
-    cmdSentEntryField.insert(0,command)
-    RUN['ser'].write(command.encode())
-    RUN['ser'].flushInput()
-    time.sleep(.1)
-    response = str(RUN['ser'].readline().strip(),'utf-8')  
+    response = send_command(command)
     last = tab7.gcodeView.index('end')
     for row in range (0,last):
       tab7.gcodeView.itemconfig(row, {'fg': 'black'})
@@ -10964,7 +10420,7 @@ def GCexecuteRow():
       DECspd = "10"
       ACCramp = "100"
       RUN['WC'] = GC_ST_WC_EntryField.get()
-      LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+      LoopMode = get_loop_mode()
       Filename = GcodeFilenameField.get() + ".txt"
       command = "WC"+"X"+RUN['xVal']+"Y"+RUN['yVal']+"Z"+RUN['zVal']+"Rz"+rzVal+"Ry"+ryVal+"Rx"+rxVal+"J7"+J7Val+"J8"+J8Val+"J9"+J9Val+speedPrefix+Speed+"Ac"+ACCspd+"Dc"+DECspd+"Rm"+ACCramp+"W"+RUN['WC']+"Lm"+LoopMode+"Fn"+Filename+"\n"
       cmdSentEntryField.delete(0, 'end') 
@@ -11132,7 +10588,7 @@ def GCexecuteRow():
 
       Rounding = "0"
       RUN['WC'] = GC_ST_WC_EntryField.get()
-      #LoopMode = str(CAL['J1OpenLoopVal'].get())+str(CAL['J2OpenLoopVal'].get())+str(CAL['J3OpenLoopVal'].get())+str(CAL['J4OpenLoopVal'].get())+str(CAL['J5OpenLoopVal'].get())+str(CAL['J6OpenLoopVal'].get())
+      #LoopMode = get_loop_mode()
       LoopMode ="111111"
       #DisWrist = str(CAL['DisableWristRotVal'].get())
       Filename = GcodeFilenameField.get() + ".txt"
@@ -11271,11 +10727,11 @@ ProgEntryField = Entry(leftPanel, width=15, justify="center")
 ProgEntryField.grid(row=0, column=1, sticky="ew", padx=2, pady=(4, 2))
 
 # Row 1: Load button
-loadBut = ttk.Button(leftPanel, text="Load", command=loadProg)
+loadBut = _make_ttk_button(leftPanel, "Load", loadProg)
 loadBut.grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
 # Row 2: New Prog button
-savProg = ttk.Button(leftPanel, text="New Prog", command=CreateProg)
+savProg = _make_ttk_button(leftPanel, "New Prog", CreateProg)
 savProg.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
 # Row 3: Incremental Jog checkbox and entry field
@@ -11304,7 +10760,9 @@ speedLab.grid(row=0, column=0, sticky="w", padx=2, pady=1)
 speedEntryField = Entry(speedFrame, width=4, justify="center")
 speedEntryField.grid(row=0, column=1, sticky="ew", padx=2, pady=1)
 
-speedOptionMenu = OptionMenu(speedFrame, speedOption, "Percent", "Percent", "Seconds", "mm per Sec")
+speedOptionMenu = _make_dropdown(
+  speedFrame, speedOption, ("Percent", "Seconds", "mm per Sec"), width=14
+)
 speedOptionMenu.grid(row=0, column=2, sticky="ew", padx=2, pady=1)
 
 ACCLab = Label(speedFrame, text="Acceleration")
@@ -11340,12 +10798,13 @@ roundEntryField.grid(row=4, column=1, sticky="ew", padx=2, pady=1)
 Label(speedFrame, text="mm").grid(row=4, column=2, sticky="w", padx=2)
 
 # Xbox button at bottom of Motion frame (centered)
-if CE['Platform']['IS_WINDOWS']:
-    xboxBut = Button(speedFrame, command=start_xbox)
-else:
-    xboxBut = Button(speedFrame, command=xbox)
 xboxPhoto = PhotoImage(file="xbox.png")
-xboxBut.config(image=xboxPhoto)
+if CE['Platform']['IS_WINDOWS']:
+    xboxBut = Button(speedFrame, command=start_xbox, image=xboxPhoto)
+elif CE["Platform"]["IS_DARWIN"]:
+    xboxBut = _make_tool_button(speedFrame, command=xbox, image=xboxPhoto, bootstyle="secondary")
+else:
+    xboxBut = Button(speedFrame, command=xbox, image=xboxPhoto)
 xboxBut.grid(row=5, column=0, columnspan=3, pady=(5, 0))
 
 # Row 6: Virtual controls frame
@@ -11354,10 +10813,12 @@ virtualFrame.grid(row=6, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
 virtualFrame.grid_columnconfigure(0, weight=1)
 
-virtRobBut = ttk.Button(virtualFrame, text="Virtual Robot", command=lambda: launch_vtk_nonblocking(tab1))
+virtRobBut = _make_ttk_button(virtualFrame, "Virtual Robot", lambda: launch_vtk_nonblocking(tab1))
 virtRobBut.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
-offline_button = ttk.Button(virtualFrame, text="Run Offline", width=20, command=toggle_offline_mode, style="Online.TButton")
+offline_button = _make_ttk_button(
+  virtualFrame, "Run Offline", toggle_offline_mode, style="Online.TButton", width=20
+)
 offline_button.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 # Row 7: Position Commands frame
 posFrame = LabelFrame(leftPanel, text="Position Commands", padding=2)
@@ -11365,7 +10826,13 @@ posFrame.grid(row=7, column=0, columnspan=2, sticky="new", padx=2, pady=(2, 5))
 
 posFrame.grid_columnconfigure(0, weight=1)
 
-moveSelMenu = OptionMenu(posFrame, options, "Move J", "Move J", "OFF J", "Move L", "Move R", "Move A Mid", "Move A End", "Move C Center", "Move C Start", "Move C Plane", "Start Spline", "End Spline", "Move PR", "OFF PR ", "Teach PR", "Move Vis", command=posRegFieldVisible)
+moveSelMenu = _make_dropdown(
+  posFrame, options,
+  ("Move J", "OFF J", "Move L", "Move R", "Move A Mid", "Move A End",
+   "Move C Center", "Move C Start", "Move C Plane", "Start Spline", "End Spline",
+   "Move PR", "OFF PR ", "Teach PR", "Move Vis"),
+  command=posRegFieldVisible, width=18,
+)
 moveSelMenu.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
 # Position Register Entry Field (hidden by default, shown when PR moves selected)
@@ -11373,19 +10840,19 @@ SavePosEntryField = Entry(posFrame, width=4, justify="center")
 SavePosEntryField.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 SavePosEntryField.grid_remove()  # Hidden by default, shown by posRegFieldVisible()
 
-teachPosBut = ttk.Button(posFrame, text="Teach New Position", command=teachInsertBelSelected)
+teachPosBut = _make_ttk_button(posFrame, "Teach New Position", teachInsertBelSelected)
 teachPosBut.grid(row=2, column=0, sticky="ew", padx=2, pady=2)
 
-modPosBut = ttk.Button(posFrame, text="Modify Position", command=teachReplaceSelected)
+modPosBut = _make_ttk_button(posFrame, "Modify Position", teachReplaceSelected)
 modPosBut.grid(row=3, column=0, sticky="ew", padx=2, pady=2)
 
-deleteBut = ttk.Button(posFrame, text="Delete", command=deleteitem)
+deleteBut = _make_ttk_button(posFrame, "Delete", deleteitem)
 deleteBut.grid(row=4, column=0, sticky="ew", padx=2, pady=2)
 
-returnBut = ttk.Button(posFrame, text="Return", command=insertReturn)
+returnBut = _make_ttk_button(posFrame, "Return", insertReturn)
 returnBut.grid(row=5, column=0, sticky="ew", padx=2, pady=2)
 
-autoCalBut = ttk.Button(posFrame, text="Auto Calibrate CMD", command=insCalibrate)
+autoCalBut = _make_ttk_button(posFrame, "Auto Calibrate CMD", insCalibrate)
 CalibrateBut = autoCalBut  # Alias for compatibility
 autoCalBut.grid(row=6, column=0, sticky="ew", padx=2, pady=2)
 
@@ -11399,14 +10866,14 @@ visionFrame.grid_columnconfigure(2, weight=1)
 visionFrame.grid_columnconfigure(3, weight=1)
 
 # Row 0: Camera On and Camera Off buttons
-camOnBut = ttk.Button(visionFrame, text="Camera On", command=cameraOn)
+camOnBut = _make_ttk_button(visionFrame, "Camera On", cameraOn)
 camOnBut.grid(row=0, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
-camOffBut = ttk.Button(visionFrame, text="Camera Off", command=cameraOff)
+camOffBut = _make_ttk_button(visionFrame, "Camera Off", cameraOff)
 camOffBut.grid(row=0, column=2, columnspan=2, sticky="ew", padx=2, pady=2)
 
 # Row 1: Vision Find button
-visFindBut = ttk.Button(visionFrame, text="Vision Find", command=insertvisFind)
+visFindBut = _make_ttk_button(visionFrame, "Vision Find", insertvisFind)
 visFindBut.grid(row=1, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 2))
 
 # Row 2: Pass Tab and Fail Tab labels
@@ -11433,7 +10900,7 @@ waitContainer.grid(row=9, column=0, columnspan=2, sticky="ew", padx=2, pady=(2, 
 waitContainer.grid_columnconfigure(0, weight=1)
 waitContainer.grid_columnconfigure(1, weight=0)
 
-waitSecBut = ttk.Button(waitContainer, text="Wait Time (seconds)", command=waitTime)
+waitSecBut = _make_ttk_button(waitContainer, "Wait Time (seconds)", waitTime)
 waitSecBut.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
 waitSecField = Entry(waitContainer, width=8, justify="center")
@@ -11479,26 +10946,37 @@ except:
 # Import tk to get regular Button (not ttk.Button)
 import tkinter as tk_base
 
-playBut = tk_base.Button(playFrame, command=runProg)
-if use_images:
-    playBut.config(image=playPhoto)
-    playBut.image = playPhoto  # Keep reference
+if CE["Platform"]["IS_DARWIN"]:
+    playBut = _make_tool_button(
+      playFrame, command=runProg,
+      image=playPhoto if use_images else None,
+      text="" if use_images else "▶", bootstyle="success",
+    )
+    revBut = _make_tool_button(playFrame, "REV", stepRev, bootstyle="secondary")
+    fwdBut = _make_tool_button(playFrame, "FWD", stepFwd, bootstyle="secondary")
+    stopBut = _make_tool_button(
+      playFrame, command=stopProg,
+      image=stopPhoto if use_images else None,
+      text="" if use_images else "■", bootstyle="danger",
+    )
 else:
-    playBut.config(text="▶", width=8, height=2)
+    playBut = tk_base.Button(playFrame, command=runProg)
+    if use_images:
+        playBut.config(image=playPhoto)
+        playBut.image = playPhoto
+    else:
+        playBut.config(text="▶", width=8, height=2)
+    revBut = tk_base.Button(playFrame, text="REV", command=stepRev, height=2, font=("Arial", 10))
+    fwdBut = tk_base.Button(playFrame, text="FWD", command=stepFwd, height=2, font=("Arial", 10))
+    stopBut = tk_base.Button(playFrame, command=stopProg)
+    if use_images:
+        stopBut.config(image=stopPhoto)
+        stopBut.image = stopPhoto
+    else:
+        stopBut.config(text="⬛", width=8, height=2)
 playBut.grid(row=0, column=0, sticky="nsew", padx=2, pady=0)
-
-revBut = tk_base.Button(playFrame, text="REV", command=stepRev, height=2, font=("Arial", 10))
 revBut.grid(row=0, column=1, sticky="nsew", padx=2, pady=0)
-
-fwdBut = tk_base.Button(playFrame, text="FWD", command=stepFwd, height=2, font=("Arial", 10))
 fwdBut.grid(row=0, column=2, sticky="nsew", padx=2, pady=0)
-
-stopBut = tk_base.Button(playFrame, command=stopProg)
-if use_images:
-    stopBut.config(image=stopPhoto)
-    stopBut.image = stopPhoto  # Keep reference
-else:
-    stopBut.config(text="⬛", width=8, height=2)
 stopBut.grid(row=0, column=3, sticky="nsew", padx=2, pady=0)
 
 # Row 2: Program view with scrollbar
@@ -11527,19 +11005,19 @@ manEntryField = Entry(manEntryFrame, width=60)
 manEntryField.grid(row=0, column=0, columnspan=5, sticky="ew", padx=2, pady=(2, 5))
 
 # Five buttons below entry field (equal width)
-getSelBut = ttk.Button(manEntryFrame, text="Get Selected", command=getSel)
+getSelBut = _make_ttk_button(manEntryFrame, "Get Selected", getSel)
 getSelBut.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 
-insertBut = ttk.Button(manEntryFrame, text="Insert", command=manInsItem)
+insertBut = _make_ttk_button(manEntryFrame, "Insert", manInsItem)
 insertBut.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 
-replaceBut = ttk.Button(manEntryFrame, text="Replace", command=manReplItem)
+replaceBut = _make_ttk_button(manEntryFrame, "Replace", manReplItem)
 replaceBut.grid(row=1, column=2, sticky="ew", padx=2, pady=2)
 
-openTextBut = ttk.Button(manEntryFrame, text="Open Text", command=openText)
+openTextBut = _make_ttk_button(manEntryFrame, "Open Text", openText)
 openTextBut.grid(row=1, column=3, sticky="ew", padx=2, pady=2)
 
-reloadBut = ttk.Button(manEntryFrame, text="Reload", command=reloadProg)
+reloadBut = _make_ttk_button(manEntryFrame, "Reload", reloadProg)
 reloadBut.grid(row=1, column=4, sticky="ew", padx=2, pady=2)
 
 # Row 3: Position controls
@@ -11598,7 +11076,7 @@ def create_joint_jog_frame(parent, row, col, joint_name, joint_num):
     entry.grid(row=0, column=1, padx=2)
     
     # Negative jog button
-    neg_but = Button(frame, text="-", width=3)
+    neg_but = _make_tool_button(frame, "-", width=3, bootstyle="secondary")
     neg_but.grid(row=0, column=2, padx=2)
     
     # Slider
@@ -11606,7 +11084,7 @@ def create_joint_jog_frame(parent, row, col, joint_name, joint_num):
     slider.grid(row=0, column=3, sticky="ew", padx=2)
     
     # Positive jog button
-    pos_but = Button(frame, text="+", width=3)
+    pos_but = _make_tool_button(frame, "+", width=3, bootstyle="secondary")
     pos_but.grid(row=0, column=4, padx=2)
     
     # Limit labels (second row)
@@ -11827,23 +11305,6 @@ CartjogFrame.grid_columnconfigure(4, weight=1)
 CartjogFrame.grid_columnconfigure(5, weight=1)
 
 
-# Helper function for tool frame controls (no entry field)
-def create_tool_control(parent, row, col, label_text):
-    """Create a tool jog control column with horizontal buttons (no entry field)"""
-    Label(parent, font=("Arial", 14), text=label_text).grid(row=row, column=col, pady=2)
-    
-    # Create frame for horizontal button layout
-    button_frame = Frame(parent)
-    button_frame.grid(row=row+1, column=col, pady=2)
-    
-    neg_but = Button(button_frame, text="-", width=3)
-    neg_but.grid(row=0, column=0, padx=1)
-    
-    pos_but = Button(button_frame, text="+", width=3)
-    pos_but.grid(row=0, column=1, padx=1)
-    
-    return neg_but, pos_but
-
 # Helper function for cartesian controls
 def create_cart_control(parent, row, col, label_text):
     """Create a cartesian jog control column with horizontal buttons"""
@@ -11856,10 +11317,10 @@ def create_cart_control(parent, row, col, label_text):
     button_frame = Frame(parent)
     button_frame.grid(row=row+2, column=col, pady=2)
     
-    neg_but = Button(button_frame, text="-", width=3)
+    neg_but = _make_tool_button(button_frame, "-", width=3, bootstyle="secondary")
     neg_but.grid(row=0, column=0, padx=1)
     
-    pos_but = Button(button_frame, text="+", width=3)
+    pos_but = _make_tool_button(button_frame, "+", width=3, bootstyle="secondary")
     pos_but.grid(row=0, column=1, padx=1)
     
     return entry, neg_but, pos_but
@@ -12001,10 +11462,11 @@ def create_tool_control(parent, col, label_text):
     button_frame = Frame(parent)
     button_frame.grid(row=1, column=col, pady=2)
     
-    neg_but = Button(button_frame, text="-", width=3)
+    jog_bs = "outline-light" if CE["Platform"]["IS_DARWIN"] else "secondary"
+    neg_but = _make_tool_button(button_frame, "-", width=3, bootstyle=jog_bs)
     neg_but.grid(row=0, column=0, padx=1)
     
-    pos_but = Button(button_frame, text="+", width=3)
+    pos_but = _make_tool_button(button_frame, "+", width=3, bootstyle=jog_bs)
     pos_but.grid(row=0, column=1, padx=1)
     
     return neg_but, pos_but
@@ -12164,13 +11626,13 @@ J7buttonFrame.grid_columnconfigure(0, weight=1)
 J7buttonFrame.grid_columnconfigure(1, weight=0)
 J7buttonFrame.grid_columnconfigure(2, weight=1)
 
-J7jogNegBut = Button(J7buttonFrame, text="-", width=3)
+J7jogNegBut = _make_tool_button(J7buttonFrame, "-", width=3, bootstyle="secondary")
 J7jogNegBut.grid(row=0, column=0, sticky="w", padx=(0, 2))
 
 J7slideLimLab = Entry(J7buttonFrame, width=8, justify="center", state="readonly")
 J7slideLimLab.grid(row=0, column=1, padx=2)
 
-J7jogPosBut = Button(J7buttonFrame, text="+", width=3)
+J7jogPosBut = _make_tool_button(J7buttonFrame, "+", width=3, bootstyle="secondary")
 J7jogPosBut.grid(row=0, column=2, sticky="e", padx=(2, 0))
 
 # Bind J7 events
@@ -12235,13 +11697,13 @@ J8buttonFrame.grid_columnconfigure(0, weight=1)
 J8buttonFrame.grid_columnconfigure(1, weight=0)
 J8buttonFrame.grid_columnconfigure(2, weight=1)
 
-J8jogNegBut = Button(J8buttonFrame, text="-", width=3)
+J8jogNegBut = _make_tool_button(J8buttonFrame, "-", width=3, bootstyle="secondary")
 J8jogNegBut.grid(row=0, column=0, sticky="w", padx=(0, 2))
 
 J8slideLimLab = Entry(J8buttonFrame, width=8, justify="center", state="readonly")
 J8slideLimLab.grid(row=0, column=1, padx=2)
 
-J8jogPosBut = Button(J8buttonFrame, text="+", width=3)
+J8jogPosBut = _make_tool_button(J8buttonFrame, "+", width=3, bootstyle="secondary")
 J8jogPosBut.grid(row=0, column=2, sticky="e", padx=(2, 0))
 
 # Bind J8 events
@@ -12306,13 +11768,13 @@ J9buttonFrame.grid_columnconfigure(0, weight=1)
 J9buttonFrame.grid_columnconfigure(1, weight=0)
 J9buttonFrame.grid_columnconfigure(2, weight=1)
 
-J9jogNegBut = Button(J9buttonFrame, text="-", width=3)
+J9jogNegBut = _make_tool_button(J9buttonFrame, "-", width=3, bootstyle="secondary")
 J9jogNegBut.grid(row=0, column=0, sticky="w", padx=(0, 2))
 
 J9slideLimLab = Entry(J9buttonFrame, width=8, justify="center", state="readonly")
 J9slideLimLab.grid(row=0, column=1, padx=2)
 
-J9jogPosBut = Button(J9buttonFrame, text="+", width=3)
+J9jogPosBut = _make_tool_button(J9buttonFrame, "+", width=3, bootstyle="secondary")
 J9jogPosBut.grid(row=0, column=2, sticky="e", padx=(2, 0))
 
 # Bind J9 events
@@ -12376,8 +11838,11 @@ setoption.set("5v Output")
 # Row 0: IF command - IF [Type] [Var#] = [Value] [Action] [Dest] • [Insert]
 Label(cmdFrame, text="IF", font=("Arial", 10, "bold")).grid(row=0, column=0, sticky="w", padx=(2, 5), pady=2)
 
-iFmenu = OptionMenu(cmdFrame, iFoption, "5v Input", "5v Input", "Register", "COM Device", "MB Coil", "MB Input", "MB Hold Reg", "MB Input Reg")
-iFmenu.config(width=12)
+iFmenu = _make_dropdown(
+  cmdFrame, iFoption,
+  ("5v Input", "Register", "COM Device", "MB Coil", "MB Input", "MB Hold Reg", "MB Input Reg"),
+  width=12,
+)
 iFmenu.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
 
 IfVarEntryField = Entry(cmdFrame, width=6, justify="center")
@@ -12388,8 +11853,9 @@ Label(cmdFrame, text="=").grid(row=0, column=3, padx=2)
 IfInputEntryField = Entry(cmdFrame, width=6, justify="center")
 IfInputEntryField.grid(row=0, column=4, sticky="ew", padx=2, pady=2)
 
-iFSelmenu = OptionMenu(cmdFrame, iFselection, "Call Prog", "Call Prog", "Jump Tab", "Stop")
-iFSelmenu.config(width=9)
+iFSelmenu = _make_dropdown(
+  cmdFrame, iFselection, ("Call Prog", "Jump Tab", "Stop"), width=9
+)
 iFSelmenu.grid(row=0, column=5, sticky="ew", padx=2, pady=2)
 
 IfDestEntryField = Entry(cmdFrame, width=8, justify="center")
@@ -12397,14 +11863,15 @@ IfDestEntryField.grid(row=0, column=6, sticky="ew", padx=2, pady=2)
 
 Label(cmdFrame, text="•").grid(row=0, column=7, padx=2)
 
-insertIFBut = ttk.Button(cmdFrame, text="Insert IF CMD", command=IfCMDInsert)
+insertIFBut = _make_ttk_button(cmdFrame, "Insert IF CMD", IfCMDInsert)
 insertIFBut.grid(row=0, column=8, sticky="ew", padx=2, pady=2)
 
 # Row 1: SET command - SET [Type] [Var#] = [Value] • [Insert]
 Label(cmdFrame, text="SET", font=("Arial", 10, "bold")).grid(row=1, column=0, sticky="w", padx=(2, 5), pady=2)
 
-setmenu = OptionMenu(cmdFrame, setoption, "5v Output", "5v Output", "MB Coil", "MB Register")
-setmenu.config(width=12)
+setmenu = _make_dropdown(
+  cmdFrame, setoption, ("5v Output", "MB Coil", "MB Register"), width=12
+)
 setmenu.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 
 setVarEntryField = Entry(cmdFrame, width=6, justify="center")
@@ -12417,14 +11884,15 @@ setInputEntryField.grid(row=1, column=4, sticky="ew", padx=2, pady=2)
 
 Label(cmdFrame, text="•").grid(row=1, column=7, padx=2)
 
-insertSetBut = ttk.Button(cmdFrame, text="Insert set CMD", command=SetCMDInsert)
+insertSetBut = _make_ttk_button(cmdFrame, "Insert set CMD", SetCMDInsert)
 insertSetBut.grid(row=1, column=8, sticky="ew", padx=2, pady=2)
 
 # Row 2: WAIT command - WAIT [Type] [Var#] = [Value] Timeout = [Time] • [Insert]
 Label(cmdFrame, text="WAIT", font=("Arial", 10, "bold")).grid(row=2, column=0, sticky="w", padx=(2, 5), pady=2)
 
-waitmenu = OptionMenu(cmdFrame, waitoption, "5v Input", "5v Input", "MB Coil", "MB Input")
-waitmenu.config(width=12)
+waitmenu = _make_dropdown(
+  cmdFrame, waitoption, ("5v Input", "MB Coil", "MB Input"), width=12
+)
 waitmenu.grid(row=2, column=1, sticky="ew", padx=2, pady=2)
 
 waitVarEntryField = Entry(cmdFrame, width=6, justify="center")
@@ -12442,7 +11910,7 @@ waitTimeoutEntryField.grid(row=2, column=6, sticky="ew", padx=2, pady=2)
 
 Label(cmdFrame, text="•").grid(row=2, column=7, padx=2)
 
-insertWaitBut = ttk.Button(cmdFrame, text="Insert WAIT CMD", command=WaitCMDInsert)
+insertWaitBut = _make_ttk_button(cmdFrame, "Insert WAIT CMD", WaitCMDInsert)
 insertWaitBut.grid(row=2, column=8, sticky="ew", padx=2, pady=2)
 
 # Navigation container (2x2 grid layout)
@@ -12456,26 +11924,26 @@ navFrame.grid_columnconfigure(2, weight=1, minsize=100)  # Button 2
 navFrame.grid_columnconfigure(3, weight=1, minsize=80)   # Entry 2
 
 # Row 0: Create Tab | Call Program
-createTabBut = ttk.Button(navFrame, text="Create Tab", command=tabNumber)
+createTabBut = _make_ttk_button(navFrame, "Create Tab", tabNumber)
 createTabBut.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
 tabNumEntryField = Entry(navFrame, width=8, justify="center")
 tabNumEntryField.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
 
-callProgBut = ttk.Button(navFrame, text="Call Program", command=insertCallProg)
+callProgBut = _make_ttk_button(navFrame, "Call Program", insertCallProg)
 callProgBut.grid(row=0, column=2, sticky="ew", padx=2, pady=2)
 
 changeProgEntryField = Entry(navFrame, width=8, justify="center")
 changeProgEntryField.grid(row=0, column=3, sticky="ew", padx=2, pady=2)
 
 # Row 1: Jump to Tab | Play Gcode
-jumpTabBut = ttk.Button(navFrame, text="Jump to Tab", command=jumpTab)
+jumpTabBut = _make_ttk_button(navFrame, "Jump to Tab", jumpTab)
 jumpTabBut.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 
 jumpTabEntryField = Entry(navFrame, width=8, justify="center")
 jumpTabEntryField.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 
-playGcodeBut = ttk.Button(navFrame, text="Play Gcode", command=insertGCprog)
+playGcodeBut = _make_ttk_button(navFrame, "Play Gcode", insertGCprog)
 playGcodeBut.grid(row=1, column=2, sticky="ew", padx=2, pady=2)
 
 PlayGCEntryField = Entry(navFrame, width=8, justify="center")
@@ -12502,7 +11970,7 @@ Label(regFrame, text="Element", font=("Arial", 8)).grid(row=0, column=5, sticky=
 Label(regFrame, text="(++/--)", font=("Arial", 8)).grid(row=0, column=6, sticky="w", padx=2)
 
 # Row 1: Buttons and entry fields
-RegNumBut = ttk.Button(regFrame, text="Register", command=insertRegister)
+RegNumBut = _make_ttk_button(regFrame, "Register", insertRegister)
 RegNumBut.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 
 regNumEntryField = Entry(regFrame, width=6, justify="center")
@@ -12511,7 +11979,7 @@ regNumEntryField.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 regEqEntryField = Entry(regFrame, width=6, justify="center")
 regEqEntryField.grid(row=1, column=2, sticky="ew", padx=2, pady=2)
 
-StorPosBut = ttk.Button(regFrame, text="Position Register", command=storPos)
+StorPosBut = _make_ttk_button(regFrame, "Position Register", storPos)
 StorPosBut.grid(row=1, column=3, sticky="ew", padx=(10, 2), pady=2)
 
 storPosNumEntryField = Entry(regFrame, width=6, justify="center")
@@ -12546,7 +12014,7 @@ Label(devFrame, text="Port", font=("Arial", 8)).grid(row=0, column=4, sticky="w"
 Label(devFrame, text="Char", font=("Arial", 8)).grid(row=0, column=5, sticky="w", padx=2)
 
 # Row 1: Buttons and entry fields
-servoBut = ttk.Button(devFrame, text="Servo", command=Servo)
+servoBut = _make_ttk_button(devFrame, "Servo", Servo)
 servoBut.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 
 servoNumEntryField = Entry(devFrame, width=6, justify="center")
@@ -12555,7 +12023,7 @@ servoNumEntryField.grid(row=1, column=1, sticky="ew", padx=2, pady=2)
 servoPosEntryField = Entry(devFrame, width=6, justify="center")
 servoPosEntryField.grid(row=1, column=2, sticky="ew", padx=2, pady=2)
 
-readCOMBut = ttk.Button(devFrame, text="Read COM Device", command=ReadAuxCom)
+readCOMBut = _make_ttk_button(devFrame, "Read COM Device", ReadAuxCom)
 readCOMBut.grid(row=1, column=3, sticky="ew", padx=(10, 2), pady=2)
 
 auxPortEntryField = Entry(devFrame, width=6, justify="center")
@@ -12630,7 +12098,7 @@ ComPortLab = Label(commFrame, text="TEENSY COM PORT:")
 ComPortLab.grid(row=0, column=0, sticky="w", padx=2, pady=(2, 2))
 
 com1SelectedValue = tk.StringVar(value=default_comport1 or "None")
-com1Select = tk.OptionMenu(commFrame, com1SelectedValue, *port_choices, command=setCom)
+com1Select = _make_dropdown(commFrame, com1SelectedValue, port_choices, command=setCom, width=28)
 com1Select.grid(row=1, column=0, sticky="ew", padx=2, pady=2)
 
 # 5v IO Board COM Port
@@ -12638,7 +12106,7 @@ ComPortLab2 = Label(commFrame, text="5v IO BOARD COM PORT:")
 ComPortLab2.grid(row=2, column=0, sticky="w", padx=2, pady=(15, 2))
 
 com2SelectedValue = tk.StringVar(value=default_comport2 or "None")
-com2Select = tk.OptionMenu(commFrame, com2SelectedValue, *port_choices, command=setCom2)
+com2Select = _make_dropdown(commFrame, com2SelectedValue, port_choices, command=setCom2, width=28)
 com2Select.grid(row=3, column=0, sticky="ew", padx=2, pady=2)
 
 # ============================================================================
@@ -12889,18 +12357,20 @@ themeFrame.grid(row=1, column=5, sticky="nsew", padx=2, pady=2)
 themeFrame.grid_columnconfigure(0, weight=1)
 themeFrame.grid_columnconfigure(1, weight=1)
 
-# Theme buttons
-lightBut = Button(themeFrame, text="  Light  ", command=lightTheme)
+# Theme buttons (ttkbootstrap on macOS — tk.Button text invisible until clicked)
+lightBut = _make_theme_button(themeFrame, "  Light  ", lightTheme, bootstyle="light-outline")
 lightBut.grid(row=0, column=0, sticky="ew", padx=2, pady=2)
 
-darkBut = Button(themeFrame, text="  Dark   ", command=darkTheme)
+darkBut = _make_theme_button(themeFrame, "  Dark   ", darkTheme, bootstyle="dark")
 darkBut.grid(row=0, column=1, sticky="ew", padx=2, pady=2)
 
 # Robot Color label and dropdown
 robotColorLab = Label(themeFrame, text="Robot Color", font=("Arial", 10, "bold"))
 robotColorLab.grid(row=1, column=0, columnspan=2, sticky="w", padx=2, pady=(10, 2))
 
-main_color_dropdown = ttk.OptionMenu(themeFrame, main_color_var, main_color_var.get(), *color_options, command=update_main_color)
+main_color_dropdown = _make_dropdown(
+  themeFrame, main_color_var, color_options, command=update_main_color, width=24
+)
 main_color_dropdown.grid(row=2, column=0, columnspan=2, sticky="ew", padx=2, pady=2)
 
 
@@ -14967,8 +14437,8 @@ match CE['Platform']['OS']:
       CAL['curCam'] = chosen_label
       logger.debug(f"Debug - User picked: {chosen_label}")
 
-  case "Linux":
-    # Build label->id map
+  case "Linux" | "Darwin":
+    # Build label->id map (Linux: /dev/video*, macOS: OpenCV index)
     camMap = {c.label: c.id for c in CE['Cameras']['Enum']}
     camList = list(camMap.keys())
     logger.debug(f"camMap value: {camMap}")
